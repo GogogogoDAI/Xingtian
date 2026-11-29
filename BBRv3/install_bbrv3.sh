@@ -74,17 +74,22 @@ check_os() {
             ;;
     esac
 
-    # Debian 13 (Trixie) 特殊提示
-    if [[ "$DEBIAN_CODENAME" == "trixie" ]]; then
-        info "检测到 Debian 13 (Trixie) ✓"
-        info "Trixie 默认内核为 6.12，原生支持 BBRv3，无需升级内核！"
-    elif [[ "$DEBIAN_CODENAME" == "bookworm" ]]; then
-        info "检测到 Debian 12 (Bookworm)，默认内核 6.1，需要升级至 backports 内核（≥6.5）"
-    elif [[ "$DEBIAN_CODENAME" == "bullseye" ]]; then
-        info "检测到 Debian 11 (Bullseye)，默认内核 5.10，需要升级内核"
-    elif [[ "$DEBIAN_CODENAME" == "buster" ]]; then
-        warn "检测到 Debian 10 (Buster)，支持有限，建议升级到 Debian 12/13"
-    fi
+    # 各版本提示（所有版本均需安装 BBRv3 内核）
+    case "$DEBIAN_CODENAME" in
+        trixie)
+            info "检测到 Debian 13 (Trixie) ✓"
+            warn "Trixie 默认内核【不含 BBRv3】，需通过选项 [1] 安装 BBRv3 内核"
+            ;;
+        bookworm)
+            info "检测到 Debian 12 (Bookworm)，默认内核 6.1，需通过选项 [1] 升级内核后启用 BBRv3"
+            ;;
+        bullseye)
+            info "检测到 Debian 11 (Bullseye)，默认内核 5.10，需通过选项 [1] 升级内核后启用 BBRv3"
+            ;;
+        buster)
+            warn "检测到 Debian 10 (Buster)，支持有限，建议升级到 Debian 12/13"
+            ;;
+    esac
 
     info "Debian 版本：$DEBIAN_VER  代号：$DEBIAN_CODENAME"
 }
@@ -125,11 +130,31 @@ get_current_kernel_info() {
     CURRENT_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
 }
 
-# 判断 BBR 实际版本
-# 注意：内核标识符始终为 "bbr"，BBRv3 通过内核版本区分
-# - 内核 >= 6.5：BBRv3（Google 官方正式合并版本）
-# - 内核 >= 6.2：BBRv3 早期版本
-# - 内核  4.9~6.1：BBRv1
+# 检测 BBRv3 实际支持情况
+# 核心逻辑：内核版本号 >= 6.5 只是必要条件，不代表 Debian 默认内核含 BBRv3
+# 通过实际检测 tcp_bbr 模块 + 内核配置来判断
+check_bbrv3_support() {
+    KERNEL_VER=$(uname -r | cut -d'-' -f1)
+    KERNEL_MAJOR=$(echo "$KERNEL_VER" | cut -d'.' -f1)
+    KERNEL_MINOR=$(echo "$KERNEL_VER" | cut -d'.' -f2)
+
+    # 1. 检测 bbr 是否在可用列表中（最直接的方法）
+    if grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        BBR3_CAPABLE=true
+    # 2. 尝试 modprobe 加载 tcp_bbr 模块
+    elif modprobe tcp_bbr 2>/dev/null && \
+         grep -qw "bbr" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        BBR3_CAPABLE=true
+    # 3. 检查内核编译配置是否含 BBR
+    elif [[ -f /boot/config-$(uname -r) ]] && \
+         grep -q "CONFIG_TCP_CONG_BBR=y\|CONFIG_TCP_CONG_BBR=m" /boot/config-$(uname -r) 2>/dev/null; then
+        BBR3_CAPABLE=true
+    else
+        BBR3_CAPABLE=false
+    fi
+}
+
+# 判断 BBR 实际版本（仅供显示用，内核 sysctl 始终显示 "bbr"）
 get_bbr_version_label() {
     local kernel_ver major minor
     kernel_ver=$(uname -r | grep -oP '^\d+\.\d+')
@@ -138,26 +163,13 @@ get_bbr_version_label() {
 
     if (( major > 6 )) || { (( major == 6 )) && (( minor >= 5 )); }; then
         BBR_VERSION_LABEL="v3"
-        BBR_VERSION_NOTE="（内核 ${major}.${minor} ≥ 6.5，正式 BBRv3）"
+        BBR_VERSION_NOTE="（内核 ${major}.${minor} ≥ 6.5，BBRv3 正式版）"
     elif (( major == 6 )) && (( minor >= 2 )); then
         BBR_VERSION_LABEL="v3-early"
-        BBR_VERSION_NOTE="（内核 ${major}.${minor}，BBRv3 早期合并版）"
+        BBR_VERSION_NOTE="（内核 ${major}.${minor}，BBRv3 早期版）"
     else
         BBR_VERSION_LABEL="v1"
         BBR_VERSION_NOTE="（内核 ${major}.${minor} < 6.2，BBRv1）"
-    fi
-}
-
-check_bbrv3_support() {
-    # BBRv3 正式合并：内核 >= 6.5；早期支持：>= 6.2
-    KERNEL_VER=$(uname -r | cut -d'-' -f1)
-    KERNEL_MAJOR=$(echo "$KERNEL_VER" | cut -d'.' -f1)
-    KERNEL_MINOR=$(echo "$KERNEL_VER" | cut -d'.' -f2)
-
-    if (( KERNEL_MAJOR > 6 )) || { (( KERNEL_MAJOR == 6 )) && (( KERNEL_MINOR >= 2 )); }; then
-        BBR3_CAPABLE=true
-    else
-        BBR3_CAPABLE=false
     fi
 }
 
@@ -223,20 +235,26 @@ show_status() {
 
     # ── BBRv3 内核能力标注 ──────────────────────────────────────
     if [[ "$BBR3_CAPABLE" == "true" ]]; then
-        printf "  %-22s ${GREEN}%s${RESET}\n" "BBRv3 内核："  "✓ 支持（$CURRENT_KERNEL）"
+        printf "  %-22s ${GREEN}%s${RESET}\n" "BBRv3 内核："  "✓ 已安装 BBRv3 内核（$CURRENT_KERNEL）"
     else
-        printf "  %-22s ${YELLOW}%s${RESET}\n" "BBRv3 内核："  "✗ 需升级（≥6.5 正式版，当前 $CURRENT_KERNEL）"
+        printf "  %-22s ${RED}%s${RESET}\n"   "BBRv3 内核："  "✗ 未检测到 BBRv3 内核，请选 [1] 安装"
     fi
 
     # Debian 13 (Trixie) 附加提示
-    if [[ "$CODENAME" == "trixie" && "$BBR3_CAPABLE" == "true" ]]; then
-        printf "  %-22s ${GREEN}%s${RESET}\n" "Trixie 状态："  "✓ 原生 BBRv3 内核，可直接启用（选项 2）"
+    if [[ "$CODENAME" == "trixie" ]]; then
+        if [[ "$BBR3_CAPABLE" == "false" ]]; then
+            printf "  %-22s ${RED}%s${RESET}\n"    "Trixie 提示："  "✗ 默认内核不含 BBRv3，请选 [1] 安装 BBRv3 内核"
+        elif [[ "$CURRENT_BBR" != "bbr" ]]; then
+            printf "  %-22s ${YELLOW}%s${RESET}\n" "Trixie 提示："  "已装 BBRv3 内核但未启用，请选 [2] 启用"
+        else
+            printf "  %-22s ${GREEN}%s${RESET}\n"  "Trixie 提示："  "✓ BBRv3 内核已安装并启用"
+        fi
     fi
 
     # ── 说明：为何显示 bbr 而非 bbrv3 ─────────────────────────
     echo ""
-    echo -e "  ${YELLOW}[说明]${RESET} Linux 内核的 sysctl 标识符始终为 ${BOLD}bbr${RESET}，BBRv3 并非单独名称。"
-    echo -e "         实际运行版本由${BOLD}内核版本${RESET}决定：内核 ≥6.5 = BBRv3，< 6.2 = BBRv1"
+    echo -e "  ${YELLOW}[说明]${RESET} Linux sysctl 中 BBR 始终标识为 ${BOLD}\"bbr\"${RESET}（v1/v3 均如此），实际版本由内核决定。"
+    echo -e "         ${RED}Debian 各版本默认内核均不含 BBRv3${RESET}，须通过选项 [1] 安装专用内核后重启，再选 [2] 启用。"
     hr
 }
 
@@ -246,8 +264,8 @@ show_menu() {
     echo ""
     echo -e "  ${BOLD}请选择操作：${RESET}"
     echo ""
-    echo -e "  ${GREEN}1)${RESET} 自动安装最新 BBRv3 内核（推荐，从 Debian backports）"
-    echo -e "  ${GREEN}2)${RESET} 仅启用 BBR（当前内核已满足版本要求 / Debian 13 推荐）"
+    echo -e "  ${GREEN}1)${RESET} 安装 BBRv3 内核（所有版本包括 Debian 13 均需此步）"
+    echo -e "  ${GREEN}2)${RESET} 启用 BBR（安装 BBRv3 内核并重启后执行此步）"
     echo -e "  ${GREEN}3)${RESET} 配置系统 sysctl 参数（网络优化）"
     echo -e "  ${GREEN}4)${RESET} 查看当前 BBR / 内核状态"
     echo -e "  ${GREEN}5)${RESET} 卸载 BBRv3 内核（恢复默认）"
@@ -266,111 +284,121 @@ show_menu() {
 install_bbrv3_kernel() {
     title "安装 BBRv3 内核"
 
-    # 更新 apt
     info "更新软件包列表..."
     apt-get update -qq 2>&1 | tee -a "$LOG_FILE"
 
-    # 确认 Debian 版本，决定 backports 源
     local DEBIAN_CODENAME
     DEBIAN_CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release 2>/dev/null || echo "bookworm")
     info "Debian Codename：$DEBIAN_CODENAME"
 
     # ----------------------------------------------------------------
-    # Debian 13 (Trixie) 特殊处理
-    # Trixie 默认内核 6.12 已原生支持 BBRv3，无需安装新内核
+    # 各版本内核策略说明
     # ----------------------------------------------------------------
-    if [[ "$DEBIAN_CODENAME" == "trixie" ]]; then
-        check_bbrv3_support
-        if [[ "$BBR3_CAPABLE" == "true" ]]; then
-            echo ""
-            echo -e "${GREEN}╔══════════════════════════════════════════════╗${RESET}"
-            echo -e "${GREEN}║  Debian 13 (Trixie) 检测到原生 BBRv3 内核   ║${RESET}"
-            echo -e "${GREEN}║  当前内核：$(uname -r)${RESET}"
-            echo -e "${GREEN}║  无需升级内核，直接启用 BBR 即可！          ║${RESET}"
-            echo -e "${GREEN}╚══════════════════════════════════════════════╝${RESET}"
-            echo ""
-            read -rp "  是否立即启用 BBR（推荐）？[Y/n] " CONFIRM
-            [[ "${CONFIRM,,}" == "n" ]] && { info "已取消。"; return; }
-            configure_sysctl_silent
-            apply_sysctl
-            echo ""
-            echo -e "${GREEN}✓ BBRv3 已在 Debian 13 上成功启用！${RESET}"
-            echo -e "  当前拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control)"
-            echo -e "  当前队列调度：$(sysctl -n net.core.default_qdisc)"
-            press_enter
-            return
-        else
-            warn "Trixie 内核版本低于预期，尝试从 trixie-backports 安装更新内核..."
-        fi
-    fi
+    echo ""
+    echo -e "  ${BOLD}=== 各版本 BBRv3 内核安装策略 ===${RESET}"
+    case "$DEBIAN_CODENAME" in
+        trixie)
+            echo -e "  ${YELLOW}Debian 13 (Trixie)：默认内核【不含 BBRv3】，需从 trixie-backports 安装 BBRv3 内核${RESET}"
+            ;;
+        bookworm)
+            echo -e "  Debian 12 (Bookworm)：默认内核 6.1 不含 BBRv3，从 bookworm-backports 安装"
+            ;;
+        bullseye)
+            echo -e "  Debian 11 (Bullseye)：默认内核 5.10 不含 BBRv3，从 bullseye-backports 安装"
+            ;;
+        buster)
+            echo -e "  ${YELLOW}Debian 10 (Buster)：backports 支持有限，建议升级系统${RESET}"
+            ;;
+        *)
+            echo -e "  未知版本，尝试通用 backports 流程"
+            ;;
+    esac
+    echo ""
 
     # ----------------------------------------------------------------
-    # Debian 10/11/12 通用：通过 backports 安装最新内核
+    # 添加 backports 源
     # ----------------------------------------------------------------
-
-    # Debian 13 的 backports 写法与旧版相同
-    local BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free"
-
-    # Debian 13 non-free-firmware 分区适配（Bookworm+ 要求）
+    local BACKPORTS_LINE
+    # Debian 12/13+ 需要 non-free-firmware 分区
     if [[ "$DEBIAN_CODENAME" == "trixie" || "$DEBIAN_CODENAME" == "bookworm" ]]; then
         BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free non-free-firmware"
+    else
+        BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free"
     fi
 
     if ! grep -qr "${DEBIAN_CODENAME}-backports" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
-        info "添加 Debian backports 源..."
+        info "添加 ${DEBIAN_CODENAME}-backports 源..."
         echo "$BACKPORTS_LINE" > /etc/apt/sources.list.d/backports.list
         apt-get update -qq 2>&1 | tee -a "$LOG_FILE"
     else
-        info "backports 源已存在，跳过。"
+        info "${DEBIAN_CODENAME}-backports 源已存在，跳过。"
     fi
 
-    # 获取 backports 中最新 linux-image
-    info "搜索 backports 中可用内核..."
+    # ----------------------------------------------------------------
+    # 搜索可用 BBRv3 内核
+    # ----------------------------------------------------------------
+    info "搜索 ${DEBIAN_CODENAME}-backports 中可用内核..."
     AVAILABLE_KERNELS=$(apt-cache search --names-only 'linux-image' \
+        -t "${DEBIAN_CODENAME}-backports" 2>/dev/null \
         | grep -E 'linux-image-[0-9]' \
         | awk '{print $1}' \
         | sort -V | tail -5)
 
-    echo ""
-    info "可用内核列表（取自 backports）："
-    echo "$AVAILABLE_KERNELS" | nl -w3 -s') '
-    echo ""
-
-    # 选择最新内核
-    LATEST_KERNEL=$(echo "$AVAILABLE_KERNELS" | tail -1)
-    if [[ -z "$LATEST_KERNEL" ]]; then
-        warn "未找到具体版本号内核，使用通用内核包..."
-        LATEST_KERNEL="linux-image-amd64"
-        [[ "$ARCH" == "aarch64" ]] && LATEST_KERNEL="linux-image-arm64"
+    # fallback：不加 -t 再搜一次
+    if [[ -z "$AVAILABLE_KERNELS" ]]; then
+        AVAILABLE_KERNELS=$(apt-cache search --names-only 'linux-image' \
+            | grep -E 'linux-image-[0-9]' \
+            | awk '{print $1}' \
+            | sort -V | tail -5)
     fi
 
-    warn "即将安装内核：${LATEST_KERNEL}"
-    warn "1GB 内存模式：已优化为低资源消耗"
+    echo ""
+    if [[ -n "$AVAILABLE_KERNELS" ]]; then
+        info "可用内核列表："
+        echo "$AVAILABLE_KERNELS" | nl -w3 -s') '
+    else
+        warn "未找到具体版本号内核，将使用架构通用包"
+    fi
+    echo ""
 
+    # 决定安装的内核包
+    local TARGET_KERNEL
+    TARGET_KERNEL=$(echo "$AVAILABLE_KERNELS" | tail -1)
+    if [[ -z "$TARGET_KERNEL" ]]; then
+        [[ "$ARCH" == "aarch64" ]] && TARGET_KERNEL="linux-image-arm64" || TARGET_KERNEL="linux-image-amd64"
+    fi
+
+    warn "即将安装内核包：${TARGET_KERNEL}"
+    warn "1GB 内存 / 双核模式：使用预编译包，无需本地编译"
     echo ""
     read -rp "  确认安装？[y/N] " CONFIRM
     [[ "${CONFIRM,,}" != "y" ]] && { info "已取消安装。"; return; }
 
-    # 安装内核（带 fallback）
-    info "安装内核 ${LATEST_KERNEL}（低内存模式）..."
+    # ----------------------------------------------------------------
+    # 执行安装
+    # ----------------------------------------------------------------
+    info "安装 ${TARGET_KERNEL}..."
     DEBIAN_FRONTEND=noninteractive apt-get install -y \
         -t "${DEBIAN_CODENAME}-backports" \
-        "${LATEST_KERNEL}" \
-        2>&1 | tee -a "$LOG_FILE" || \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        -t "${DEBIAN_CODENAME}-backports" \
-        linux-image-amd64 \
+        "${TARGET_KERNEL}" \
+        2>&1 | tee -a "$LOG_FILE" \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        "${TARGET_KERNEL}" \
         2>&1 | tee -a "$LOG_FILE"
 
-    info "内核安装完成，更新 GRUB..."
+    info "更新 GRUB 引导..."
     update-grub 2>&1 | tee -a "$LOG_FILE"
 
-    # 安装后立即配置 BBR sysctl（下次启动生效）
+    # 预写 sysctl，重启后自动生效
     configure_sysctl_silent
 
     echo ""
-    echo -e "${GREEN}✓ 内核安装完成！${RESET}"
-    warn "请重启系统以使用新内核：${BOLD}reboot${RESET}"
+    echo -e "${GREEN}╔═══════════════════════════════════════════╗${RESET}"
+    echo -e "${GREEN}║  ✓ BBRv3 内核安装完成                    ║${RESET}"
+    echo -e "${GREEN}║  下一步：reboot 重启，然后选 [2] 启用 BBR ║${RESET}"
+    echo -e "${GREEN}╚═══════════════════════════════════════════╝${RESET}"
+    echo ""
+    warn "执行重启命令：${BOLD}reboot${RESET}"
     press_enter
 }
 
