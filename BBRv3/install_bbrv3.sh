@@ -125,8 +125,31 @@ get_current_kernel_info() {
     CURRENT_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
 }
 
+# 判断 BBR 实际版本
+# 注意：内核标识符始终为 "bbr"，BBRv3 通过内核版本区分
+# - 内核 >= 6.5：BBRv3（Google 官方正式合并版本）
+# - 内核 >= 6.2：BBRv3 早期版本
+# - 内核  4.9~6.1：BBRv1
+get_bbr_version_label() {
+    local kernel_ver major minor
+    kernel_ver=$(uname -r | grep -oP '^\d+\.\d+')
+    major=$(echo "$kernel_ver" | cut -d'.' -f1)
+    minor=$(echo "$kernel_ver" | cut -d'.' -f2)
+
+    if (( major > 6 )) || { (( major == 6 )) && (( minor >= 5 )); }; then
+        BBR_VERSION_LABEL="v3"
+        BBR_VERSION_NOTE="（内核 ${major}.${minor} ≥ 6.5，正式 BBRv3）"
+    elif (( major == 6 )) && (( minor >= 2 )); then
+        BBR_VERSION_LABEL="v3-early"
+        BBR_VERSION_NOTE="（内核 ${major}.${minor}，BBRv3 早期合并版）"
+    else
+        BBR_VERSION_LABEL="v1"
+        BBR_VERSION_NOTE="（内核 ${major}.${minor} < 6.2，BBRv1）"
+    fi
+}
+
 check_bbrv3_support() {
-    # BBRv3 内核版本需要 >= 6.2（Google 官方正式合并是 6.5+）
+    # BBRv3 正式合并：内核 >= 6.5；早期支持：>= 6.2
     KERNEL_VER=$(uname -r | cut -d'-' -f1)
     KERNEL_MAJOR=$(echo "$KERNEL_VER" | cut -d'.' -f1)
     KERNEL_MINOR=$(echo "$KERNEL_VER" | cut -d'.' -f2)
@@ -164,6 +187,7 @@ EOF
 show_status() {
     get_current_kernel_info
     check_bbrv3_support
+    get_bbr_version_label
     local CODENAME
     CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release 2>/dev/null || echo "unknown")
     local DEBIAN_VER_SHOW
@@ -174,26 +198,45 @@ show_status() {
     hr
     printf "  %-22s %s\n" "Debian 版本："    "$DEBIAN_VER_SHOW ($CODENAME)"
     printf "  %-22s %s\n" "内核版本："        "$CURRENT_KERNEL"
-    printf "  %-22s %s\n" "拥塞控制算法："    "$CURRENT_BBR"
     printf "  %-22s %s\n" "队列调度算法："    "$CURRENT_QDISC"
 
-    if [[ "$BBR3_CAPABLE" == "true" ]]; then
-        printf "  %-22s ${GREEN}%s${RESET}\n" "BBRv3 支持："  "✓ 当前内核支持（$CURRENT_KERNEL）"
-    else
-        printf "  %-22s ${YELLOW}%s${RESET}\n" "BBRv3 支持："  "✗ 需要升级内核（≥6.2，推荐 6.5+）"
-    fi
-
-    # 检测 BBR 是否已激活
+    # ── BBR 状态显示（含版本标注）──────────────────────────────
     if [[ "$CURRENT_BBR" == "bbr" ]]; then
+        if [[ "$BBR_VERSION_LABEL" == "v3" ]]; then
+            # 内核 ≥6.5：确认是 BBRv3
+            printf "  %-22s ${GREEN}%s${RESET}\n" "拥塞控制算法：" \
+                "bbr  ➜  ${BOLD}实际运行 BBRv3${RESET}${GREEN} ✓ ${BBR_VERSION_NOTE}"
+        elif [[ "$BBR_VERSION_LABEL" == "v3-early" ]]; then
+            # 内核 6.2~6.4：BBRv3 早期合并
+            printf "  %-22s ${GREEN}%s${RESET}\n" "拥塞控制算法：" \
+                "bbr  ➜  ${BOLD}实际运行 BBRv3（早期）${RESET}${GREEN} ✓ ${BBR_VERSION_NOTE}"
+        else
+            # 内核 <6.2：BBRv1
+            printf "  %-22s ${YELLOW}%s${RESET}\n" "拥塞控制算法：" \
+                "bbr  ➜  实际运行 BBRv1 ${BBR_VERSION_NOTE}"
+        fi
         printf "  %-22s ${GREEN}%s${RESET}\n" "BBR 状态："    "✓ 已启用"
     else
+        printf "  %-22s %s\n"                 "拥塞控制算法：" "$CURRENT_BBR"
         printf "  %-22s ${RED}%s${RESET}\n"   "BBR 状态："    "✗ 未启用"
     fi
 
-    # Debian 13 (Trixie) 原生 BBRv3 提示
+    # ── BBRv3 内核能力标注 ──────────────────────────────────────
+    if [[ "$BBR3_CAPABLE" == "true" ]]; then
+        printf "  %-22s ${GREEN}%s${RESET}\n" "BBRv3 内核："  "✓ 支持（$CURRENT_KERNEL）"
+    else
+        printf "  %-22s ${YELLOW}%s${RESET}\n" "BBRv3 内核："  "✗ 需升级（≥6.5 正式版，当前 $CURRENT_KERNEL）"
+    fi
+
+    # Debian 13 (Trixie) 附加提示
     if [[ "$CODENAME" == "trixie" && "$BBR3_CAPABLE" == "true" ]]; then
         printf "  %-22s ${GREEN}%s${RESET}\n" "Trixie 状态："  "✓ 原生 BBRv3 内核，可直接启用（选项 2）"
     fi
+
+    # ── 说明：为何显示 bbr 而非 bbrv3 ─────────────────────────
+    echo ""
+    echo -e "  ${YELLOW}[说明]${RESET} Linux 内核的 sysctl 标识符始终为 ${BOLD}bbr${RESET}，BBRv3 并非单独名称。"
+    echo -e "         实际运行版本由${BOLD}内核版本${RESET}决定：内核 ≥6.5 = BBRv3，< 6.2 = BBRv1"
     hr
 }
 
@@ -439,14 +482,40 @@ apply_sysctl() {
 # ------ 4. 查看状态 ------
 view_status() {
     title "BBR 状态详情"
+    get_current_kernel_info
+    get_bbr_version_label
 
     echo -e "  ${BOLD}=== 内核信息 ===${RESET}"
     uname -a
     echo ""
 
-    echo -e "  ${BOLD}=== 拥塞控制状态 ===${RESET}"
-    sysctl net.ipv4.tcp_congestion_control
-    sysctl net.core.default_qdisc
+    echo -e "  ${BOLD}=== BBR 版本说明 ===${RESET}"
+    echo -e "  ${YELLOW}重要：${RESET}Linux 内核的 sysctl 中 BBR 始终标识为 ${BOLD}\"bbr\"${RESET}，"
+    echo -e "  BBRv3 ${BOLD}不会${RESET}显示为 \"bbrv3\"，实际版本由内核版本决定："
+    echo ""
+    printf "  %-18s %s\n" "内核 < 4.9："   "不支持 BBR"
+    printf "  %-18s %s\n" "内核 4.9~6.1：" "BBRv1（sysctl 显示 bbr）"
+    printf "  %-18s %s\n" "内核 6.2~6.4：" "BBRv3 早期版（sysctl 仍显示 bbr）"
+    printf "  %-18s %s\n" "内核 ≥ 6.5：  " "BBRv3 正式版（sysctl 仍显示 bbr）"
+    echo ""
+
+    echo -e "  ${BOLD}=== 当前实际状态 ===${RESET}"
+    local bbr_actual
+    if [[ "$CURRENT_BBR" == "bbr" && "$BBR_VERSION_LABEL" == "v3" ]]; then
+        bbr_actual="${GREEN}BBRv3 正式版${RESET} ✓  $BBR_VERSION_NOTE"
+    elif [[ "$CURRENT_BBR" == "bbr" && "$BBR_VERSION_LABEL" == "v3-early" ]]; then
+        bbr_actual="${GREEN}BBRv3 早期版${RESET} ✓  $BBR_VERSION_NOTE"
+    elif [[ "$CURRENT_BBR" == "bbr" ]]; then
+        bbr_actual="${YELLOW}BBRv1${RESET}  $BBR_VERSION_NOTE"
+    else
+        bbr_actual="${RED}未启用（当前：$CURRENT_BBR）${RESET}"
+    fi
+
+    printf "  %-18s " "实际运行版本："
+    echo -e "$bbr_actual"
+    printf "  %-18s %s\n" "sysctl 原始值："  "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+    printf "  %-18s %s\n" "队列调度："       "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+    printf "  %-18s %s\n" "内核版本："        "$CURRENT_KERNEL"
     echo ""
 
     echo -e "  ${BOLD}=== 可用拥塞控制算法 ===${RESET}"
