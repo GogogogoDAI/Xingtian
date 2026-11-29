@@ -66,7 +66,6 @@ is_valid_ident() {
 
 is_valid_ip() {
     local ip="$1"
-    # 简单校验 IPv4 或 IPv6
     if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         local IFS='.'
         local -a octets=($ip)
@@ -100,8 +99,38 @@ prompt_port() {
             echo "$port"
             return 0
         fi
-        warn "端口无效，请输入 1-65535 之间的整数。"
+        warn "端口无效，请输入 1-65535 之间的整数。" >&2
     done
+}
+
+prompt_bind_prefix() {
+    local bind_choice custom_ip
+    echo "请选择监听地址绑定方式:" >&2
+    echo "  1) 0.0.0.0 (监听所有 IPv4 地址，推荐)" >&2
+    echo "  2) [::]    (监听 IPv6 / 双栈地址)" >&2
+    echo "  3) 不指定 IP (仅写端口号，由系统默认绑定)" >&2
+    echo "  4) 自定义 IP (如 127.10.0.0)" >&2
+    read -r -p "请输入选项 [1-4, 默认 1]: " bind_choice
+    case "${bind_choice:-1}" in
+        1) echo "0.0.0.0:" ;;
+        2) echo "[::]:" ;;
+        3) echo "" ;;
+        4)
+            while true; do
+                custom_ip="$(prompt_default "请输入绑定 IP 地址" "127.0.0.1")"
+                if is_valid_ip "$custom_ip"; then
+                    if [[ "$custom_ip" =~ : ]] && [[ "$custom_ip" != \[*\] ]]; then
+                        echo "[${custom_ip}]:"
+                    else
+                        echo "${custom_ip}:"
+                    fi
+                    return 0
+                fi
+                warn "无效的 IP 地址。" >&2
+            done
+            ;;
+        *) echo "0.0.0.0:" ;;
+    esac
 }
 
 backup_config() {
@@ -195,7 +224,6 @@ build_sniproxy_with_dns() {
     info "准备从 GitHub (dlundquist/sniproxy) 拉取源码并编译启用 DNS (libudns) 支持的版本..."
     export DEBIAN_FRONTEND=noninteractive
 
-    # 兼容 Debian 13 (libpcre2-dev) 与旧版 Debian/Ubuntu (libpcre3-dev)
     local pcre_pkg="libpcre2-dev"
     if ! apt-cache show libpcre2-dev >/dev/null 2>&1; then
         pcre_pkg="libpcre3-dev"
@@ -245,7 +273,6 @@ build_sniproxy_with_dns() {
         return 1
     fi
 
-    # 若是通过 apt 安装后再覆盖二进制的，锁定包防止 apt upgrade 覆盖回无 DNS 版本
     if dpkg -s sniproxy >/dev/null 2>&1; then
         apt-mark hold sniproxy >/dev/null 2>&1 || true
         info "已锁定 sniproxy 软件包 (apt-mark hold)，防止系统更新覆盖回无 DNS 版本。"
@@ -264,7 +291,6 @@ install_sniproxy() {
     fi
 
     if apt-cache show sniproxy >/dev/null 2>&1; then
-        # 如果此前已锁定且已支持 DNS，无需重复覆盖；否则先解除锁定以完成 apt 基础安装
         if dpkg -s sniproxy >/dev/null 2>&1 && has_sniproxy_dns_support; then
             success "检测到已安装支持 DNS (libudns) 的 sniproxy，跳过重复安装。"
             enable_sniproxy_default
@@ -284,7 +310,7 @@ install_sniproxy() {
             success "sniproxy 安装完成，已具备 DNS (libudns) 解析支持。"
             return 0
         else
-            warn "检测到官方源安装的 sniproxy 缺少 libudns 支持（Debian 13 已知问题），无法解析 .* * / *:80 等通配规则。"
+            warn "检测到官方源安装的 sniproxy 缺少 libudns 支持（Debian 13 已知问题），无法解析 .* *:80 / *:443 等通配规则。"
             info "正在自动切换为源码编译以补齐 DNS 解析支持（保留系统 systemd 配置）..."
             build_sniproxy_with_dns
             return $?
@@ -311,17 +337,14 @@ setup_log_dir() {
 
 domain_to_regex() {
     local raw="$1"
-    # 去掉空白及前导 *. 通配符
     raw="${raw// /}"
     if [[ "$raw" == \*.* ]]; then
         raw="${raw#\*.}"
     fi
-    # 若包含正则元字符 (^ $ * + ? [ ] ( ) | \) 且非纯域名，按原样返回
     if [[ "$raw" =~ [\^\$\*\+\?\[\]\(\)\|\\\\] ]]; then
         echo "$raw"
         return 0
     fi
-    # 转义点号并匹配自身及所有子域名
     local escaped="${raw//./\\.}"
     echo "(^|\\.)${escaped}\$"
 }
@@ -381,26 +404,16 @@ write_initial_config() {
 
     echo ""
     echo -e "${CYAN}--- 选择监听与代理模式 ---${NC}"
-    echo "  1) 通用 SNI 透明代理 (监听 80 HTTP + 443 TLS，全域名转发 .* *)"
-    echo "  2) 白名单 SNI 透明代理 (监听 80 HTTP + 443 TLS，仅允许指定域名)"
+    echo "  1) 通用 SNI 透明代理 (默认添加 HTTP + HTTPS 监听，分别转发 *:80 与 *:443)"
+    echo "  2) 白名单 SNI 透明代理 (默认添加 HTTP + HTTPS 监听，仅放行指定域名到 *:80 / *:443)"
     echo "  3) 自定义单端口 / 指定后端分流 (适合反向代理或自定义端口)"
     local preset_choice
     read -r -p "请输入选项 [1-3, 默认 1]: " preset_choice
     preset_choice="${preset_choice:-1}"
 
-    local bind_choice bind_prefix=""
     echo ""
-    echo "请选择监听地址绑定方式:"
-    echo "  1) 0.0.0.0 (监听所有 IPv4 地址，推荐)"
-    echo "  2) [::]    (监听 IPv6 / 双栈地址)"
-    echo "  3) 不指定 IP (仅写端口号，由系统默认绑定)"
-    read -r -p "请输入选项 [1-3, 默认 1]: " bind_choice
-    case "${bind_choice:-1}" in
-        1) bind_prefix="0.0.0.0:" ;;
-        2) bind_prefix="[::]:" ;;
-        3) bind_prefix="" ;;
-        *) bind_prefix="0.0.0.0:" ;;
-    esac
+    local bind_prefix=""
+    bind_prefix="$(prompt_bind_prefix)"
 
     local access_log_choice enable_access_log="n"
     access_log_choice="$(prompt_default "是否记录请求访问日志到 ${LOG_DIR}/access.log? (y/n)" "n")"
@@ -414,21 +427,24 @@ write_initial_config() {
     local -a ports_to_open=()
 
     if [[ "$preset_choice" == "3" ]]; then
-        local custom_port proto_choice proto_val target_addr domain_input regex_val
+        local custom_port proto_choice proto_val default_target table_name target_addr domain_input regex_val
         custom_port="$(prompt_port "请输入监听端口" "443")"
         ports_to_open+=("$custom_port")
 
         echo "请选择协议类型:"
-        echo "  1) tls  (HTTPS / TLS SNI)"
-        echo "  2) http (明文 HTTP Host)"
+        echo "  1) tls  (HTTPS / TLS SNI，对应 table 默认目标 *:443)"
+        echo "  2) http (明文 HTTP Host，对应 table 默认目标 *:80)"
         read -r -p "请输入选项 [1/2, 默认 1]: " proto_choice
         if [[ "${proto_choice:-1}" == "2" ]]; then
             proto_val="http"
+            default_target="*:80"
+            table_name="http_hosts"
         else
             proto_val="tls"
+            default_target="*:443"
+            table_name="https_hosts"
         fi
 
-        local table_name="custom_hosts"
         local rules=""
         info "添加域名路由规则 (输入空行结束；至少添加一条规则):"
         while true; do
@@ -441,7 +457,7 @@ write_initial_config() {
                 continue
             fi
             regex_val="$(domain_to_regex "$domain_input")"
-            target_addr="$(prompt_default "  目标后端地址 (host:port 或 * 表示按 DNS 解析)" "*")"
+            target_addr="$(prompt_default "  目标后端地址 (host:port 或 ${default_target})" "${default_target}")"
             rules+="    ${regex_val} ${target_addr}"$'\n'
         done
 
@@ -459,50 +475,52 @@ write_initial_config() {
         table_blocks+="${rules}"
         table_blocks+="}"$'\n'
     else
-        local enable_http http_port https_port
-        enable_http="$(prompt_default "是否同时监听 HTTP 端口 (80)? (y/n)" "y")"
-        if [[ "$enable_http" =~ ^[Yy]$ ]]; then
-            http_port="$(prompt_port "请输入 HTTP 监听端口" "80")"
-            ports_to_open+=("$http_port")
-        fi
-        https_port="$(prompt_port "请输入 HTTPS (TLS) 监听端口" "443")"
+        local http_port https_port
+        http_port="$(prompt_port "请输入 HTTP 监听端口 (对应 table 目标 *:80)" "80")"
+        ports_to_open+=("$http_port")
+
+        https_port="$(prompt_port "请输入 HTTPS (TLS) 监听端口 (对应 table 目标 *:443)" "443")"
+        while [[ "$https_port" == "$http_port" ]]; do
+            warn "HTTPS 监听端口不能与 HTTP 监听端口 (${http_port}) 相同。"
+            https_port="$(prompt_port "请重新输入 HTTPS (TLS) 监听端口" "443")"
+        done
         ports_to_open+=("$https_port")
 
-        local rules=""
+        local http_rules="" https_rules=""
         if [[ "$preset_choice" == "2" ]]; then
             info "请输入白名单域名 (每行一个，如 netflix.com 或 *.openai.com，直接回车结束):"
             local wl_input wl_regex
             while true; do
                 read -r -p "  白名单域名 (回车完成): " wl_input || break
                 if [[ -z "$wl_input" ]]; then
-                    if [[ -n "$rules" ]]; then
+                    if [[ -n "$http_rules" ]]; then
                         break
                     fi
                     warn "白名单不能为空，请至少输入一个域名。"
                     continue
                 fi
                 wl_regex="$(domain_to_regex "$wl_input")"
-                rules+="    ${wl_regex} *"$'\n'
+                http_rules+="    ${wl_regex} *:80"$'\n'
+                https_rules+="    ${wl_regex} *:443"$'\n'
             done
         else
-            rules="    .* *"$'\n'
+            http_rules="    .* *:80"$'\n'
+            https_rules="    .* *:443"$'\n'
         fi
 
-        if [[ -n "${http_port:-}" ]]; then
-            listen_blocks+="listen ${bind_prefix}${http_port} {"$'\n'
-            listen_blocks+="    proto http"$'\n'
-            listen_blocks+="    table default_hosts"$'\n'
-            if [[ "$enable_access_log" == "y" ]]; then
-                listen_blocks+="    access_log {"$'\n'
-                listen_blocks+="        filename ${LOG_DIR}/access.log"$'\n'
-                listen_blocks+="    }"$'\n'
-            fi
-            listen_blocks+="}"$'\n\n'
+        listen_blocks+="listen ${bind_prefix}${http_port} {"$'\n'
+        listen_blocks+="    proto http"$'\n'
+        listen_blocks+="    table http_hosts"$'\n'
+        if [[ "$enable_access_log" == "y" ]]; then
+            listen_blocks+="    access_log {"$'\n'
+            listen_blocks+="        filename ${LOG_DIR}/access.log"$'\n'
+            listen_blocks+="    }"$'\n'
         fi
+        listen_blocks+="}"$'\n\n'
 
         listen_blocks+="listen ${bind_prefix}${https_port} {"$'\n'
         listen_blocks+="    proto tls"$'\n'
-        listen_blocks+="    table default_hosts"$'\n'
+        listen_blocks+="    table https_hosts"$'\n'
         if [[ "$enable_access_log" == "y" ]]; then
             listen_blocks+="    access_log {"$'\n'
             listen_blocks+="        filename ${LOG_DIR}/access.log"$'\n'
@@ -510,8 +528,12 @@ write_initial_config() {
         fi
         listen_blocks+="}"$'\n'
 
-        table_blocks+="table default_hosts {"$'\n'
-        table_blocks+="${rules}"
+        table_blocks+="table http_hosts {"$'\n'
+        table_blocks+="${http_rules}"
+        table_blocks+="}"$'\n\n'
+
+        table_blocks+="table https_hosts {"$'\n'
+        table_blocks+="${https_rules}"
         table_blocks+="}"$'\n'
     fi
 
@@ -599,6 +621,50 @@ list_tables() {
     }' "$CONFIG_FILE"
 }
 
+table_exists() {
+    local tbl="$1"
+    list_tables | grep -Fxq "$tbl"
+}
+
+detect_table_default_target() {
+    local tbl="$1"
+    local proto=""
+    if [[ -f "$CONFIG_FILE" ]]; then
+        proto="$(awk -v t="$tbl" '
+            BEGIN { in_l = 0; depth = 0; p = ""; match_t = 0 }
+            {
+                if (in_l == 0 && $0 ~ /^[[:space:]]*listen[[:space:]]+[^[:space:]]+[[:space:]]*\{/) {
+                    in_l = 1; depth = 1; p = ""; match_t = 0
+                    next
+                }
+                if (in_l == 1) {
+                    if (depth == 1 && $0 ~ /^[[:space:]]*proto[[:space:]]+/) { p = $2 }
+                    if (depth == 1 && $0 ~ /^[[:space:]]*table[[:space:]]+/ && $2 == t) { match_t = 1 }
+                    n_open = gsub(/\{/, "{", $0)
+                    n_close = gsub(/\}/, "}", $0)
+                    depth += n_open - n_close
+                    if (depth <= 0) {
+                        if (match_t && p != "") { print p; exit }
+                        in_l = 0
+                    }
+                }
+            }
+        ' "$CONFIG_FILE" 2>/dev/null || true)"
+    fi
+
+    if [[ "$proto" == "http" ]]; then
+        echo "*:80"
+    elif [[ "$proto" == "tls" ]]; then
+        echo "*:443"
+    elif [[ "$tbl" == *https* ]] || [[ "$tbl" == *tls* ]]; then
+        echo "*:443"
+    elif [[ "$tbl" == *http* ]]; then
+        echo "*:80"
+    else
+        echo "*:443"
+    fi
+}
+
 list_listeners() {
     [[ -f "$CONFIG_FILE" ]] || return 0
     awk '/^[[:space:]]*listen[[:space:]]+[^[:space:]]+[[:space:]]*\{/ {
@@ -663,7 +729,7 @@ manage_listeners_flow() {
     fi
 
     echo ""
-    echo "  a) 添加新的监听端口"
+    echo "  a) 添加新的监听端口 (自动创建对应 table)"
     echo "  d) 删除已有监听端口"
     echo "  0) 返回上级菜单"
     local act
@@ -671,25 +737,26 @@ manage_listeners_flow() {
 
     case "$act" in
         a|A)
-            local -a tables=()
-            while IFS= read -r t; do
-                [[ -n "$t" ]] && tables+=("$t")
-            done < <(list_tables)
-            if (( ${#tables[@]} == 0 )); then
-                warn "当前没有可用的 table，请先在规则管理中创建或初始化配置。"
-                return 1
+            local bind_prefix bind_addr port proto_choice proto_val default_target default_table target_table t
+            bind_prefix="$(prompt_bind_prefix)"
+
+            echo "选择协议:"
+            echo "  1) tls  (HTTPS，对应 table 默认目标 *:443)"
+            echo "  2) http (HTTP，对应 table 默认目标 *:80)"
+            read -r -p "请输入选项 [1/2, 默认 1]: " proto_choice
+            if [[ "${proto_choice:-1}" == "2" ]]; then
+                proto_val="http"
+                default_target="*:80"
+                port="$(prompt_port "请输入 HTTP 监听端口" "80")"
+                default_table="http_hosts"
+            else
+                proto_val="tls"
+                default_target="*:443"
+                port="$(prompt_port "请输入 HTTPS (TLS) 监听端口" "443")"
+                default_table="https_hosts"
             fi
 
-            local bind_choice bind_addr port proto_choice proto_val tbl_choice target_table
-            echo "选择绑定方式: 1) 0.0.0.0  2) [::]  3) 仅端口"
-            read -r -p "请输入选项 [1-3, 默认 1]: " bind_choice
-            port="$(prompt_port "请输入监听端口" "8443")"
-            case "${bind_choice:-1}" in
-                1) bind_addr="0.0.0.0:${port}" ;;
-                2) bind_addr="[::]:${port}" ;;
-                *) bind_addr="${port}" ;;
-            esac
-
+            bind_addr="${bind_prefix}${port}"
             for t in "${listeners[@]}"; do
                 if [[ "$t" == "$bind_addr" ]]; then
                     warn "监听 ${bind_addr} 已存在。"
@@ -697,26 +764,17 @@ manage_listeners_flow() {
                 fi
             done
 
-            echo "选择协议: 1) tls  2) http"
-            read -r -p "请输入选项 [1/2, 默认 1]: " proto_choice
-            if [[ "${proto_choice:-1}" == "2" ]]; then
-                proto_val="http"
-            else
-                proto_val="tls"
+            if table_exists "$default_table"; then
+                default_table="${default_table}_${port}"
             fi
 
-            echo "选择绑定的路由表 (table):"
-            local i
-            for i in "${!tables[@]}"; do
-                echo "  $((i + 1))) ${tables[$i]}"
+            while true; do
+                target_table="$(prompt_default "请输入对应的 table 名称 (若不存在将自动创建)" "${default_table}")"
+                if is_valid_ident "$target_table"; then
+                    break
+                fi
+                warn "table 名称仅允许字母、数字、下划线和短横线。"
             done
-            read -r -p "请输入序号 [1-${#tables[@]}, 默认 1]: " tbl_choice
-            tbl_choice="${tbl_choice:-1}"
-            if ! [[ "$tbl_choice" =~ ^[0-9]+$ ]] || (( tbl_choice < 1 || tbl_choice > ${#tables[@]} )); then
-                warn "无效序号。"
-                return 1
-            fi
-            target_table="${tables[$((tbl_choice - 1))]}"
 
             backup_config
             cat >> "$CONFIG_FILE" <<EOF
@@ -726,6 +784,19 @@ listen ${bind_addr} {
     table ${target_table}
 }
 EOF
+
+            if table_exists "$target_table"; then
+                info "table [${target_table}] 已存在，已直接绑定到监听 ${bind_addr}。"
+            else
+                cat >> "$CONFIG_FILE" <<EOF
+
+table ${target_table} {
+    .* ${default_target}
+}
+EOF
+                success "已自动创建 table [${target_table}] (默认转发规则: .* ${default_target})。"
+            fi
+
             success "已添加监听 ${bind_addr} (proto=${proto_val}, table=${target_table})。"
             offer_ufw_allow "$port"
             restart_and_verify
@@ -816,8 +887,8 @@ add_rule_to_table() {
                 }
             }
             if (in_tbl == 1) {
-                # 若是通配兜底规则 .* *，把新规则插在它前面
-                if (!inserted && $0 ~ /^[[:space:]]*\.\*[[:space:]]+\*[[:space:]]*$/) {
+                # 若存在通配兜底规则 (.* * / .* *:80 / .* *:443)，将新规则插在它前面
+                if (!inserted && $0 ~ /^[[:space:]]*\.\*[[:space:]]+\*(:[0-9]+)?[[:space:]]*$/) {
                     print "    " rule
                     inserted = 1
                 }
@@ -919,8 +990,11 @@ manage_tables_flow() {
         target_table="${tables[$((t_idx - 1))]}"
     fi
 
+    local default_target
+    default_target="$(detect_table_default_target "$target_table")"
+
     echo ""
-    echo -e "${CYAN}--- 路由表 [${target_table}] 当前规则 ---${NC}"
+    echo -e "${CYAN}--- 路由表 [${target_table}] 当前规则 (默认目标: ${default_target}) ---${NC}"
     local -a rules=()
     while IFS= read -r r; do
         [[ -n "$r" ]] && rules+=("$r")
@@ -938,7 +1012,7 @@ manage_tables_flow() {
     echo ""
     echo "  1) 添加域名转发规则"
     echo "  2) 删除指定规则"
-    echo "  3) 添加兜底全放行规则 (.* *)"
+    echo "  3) 添加兜底全放行规则 (.* ${default_target})"
     echo "  0) 返回上级菜单"
     local act
     read -r -p "请选择 [0-3]: " act || return 0
@@ -952,7 +1026,7 @@ manage_tables_flow() {
                 return 1
             fi
             regex_val="$(domain_to_regex "$dom")"
-            target_addr="$(prompt_default "请输入目标转发地址 (* 表示按 DNS 自动解析，或 host:port)" "*")"
+            target_addr="$(prompt_default "请输入目标转发地址 (${default_target} 或 host:port)" "${default_target}")"
             backup_config
             add_rule_to_table "$target_table" "${regex_val} ${target_addr}"
             success "已添加规则: ${regex_val} ${target_addr}"
@@ -976,8 +1050,8 @@ manage_tables_flow() {
             ;;
         3)
             backup_config
-            add_rule_to_table "$target_table" ".* *"
-            success "已确保存在全放行规则 .* *"
+            add_rule_to_table "$target_table" ".* ${default_target}"
+            success "已添加全放行规则: .* ${default_target}"
             restart_and_verify
             ;;
         0|"")
