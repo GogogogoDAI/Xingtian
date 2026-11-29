@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Debian 13 (Trixie) SNIProxy 交互式一键安装与管理脚本
-# 适用系统: Debian 13 (Trixie) 及 Debian 11 / 12 / Ubuntu 衍生版
+# 适用系统: Debian 13 (Trixie) 及 Debian 10 / 11 / 12 / Ubuntu 衍生版
 # ==============================================================================
 
 set -uo pipefail
@@ -45,7 +45,7 @@ check_debian() {
         if [[ "$os_id" == "debian" && "$ver_id" == "13" ]] || [[ "$codename" == "trixie" ]]; then
             info "检测到目标系统: Debian 13 (${codename:-trixie})"
         else
-            warn "当前系统为 ${os_id:-unknown} ${ver_id:-} (${codename:-unknown})，脚本针对 Debian 13 (Trixie) 优化，将继续兼容运行。"
+            info "检测到当前系统: ${os_id:-unknown} ${ver_id:-} (${codename:-unknown})，将以兼容模式运行。"
         fi
     fi
 
@@ -160,12 +160,50 @@ enable_sniproxy_default() {
     fi
 }
 
-install_from_source_deb() {
-    info "准备从 GitHub (dlundquist/sniproxy) 拉取源码并编译 Debian 安装包..."
+has_sniproxy_dns_support() {
+    local bin_path
+    bin_path="$(command -v sniproxy 2>/dev/null || echo "/usr/sbin/sniproxy")"
+    [[ -x "$bin_path" ]] && ldd "$bin_path" 2>/dev/null | grep -q "libudns"
+}
+
+ensure_systemd_service() {
+    if systemctl list-unit-files 2>/dev/null | grep -q '^sniproxy\.service'; then
+        return 0
+    fi
+
+    info "未检测到系统自带 sniproxy.service，正在创建 systemd 服务单元..."
+    cat > /etc/systemd/system/sniproxy.service <<'EOF'
+[Unit]
+Description=HTTPS SNI Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sniproxy -f -c /etc/sniproxy.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    success "已创建 /etc/systemd/system/sniproxy.service。"
+}
+
+build_sniproxy_with_dns() {
+    info "准备从 GitHub (dlundquist/sniproxy) 拉取源码并编译启用 DNS (libudns) 支持的版本..."
     export DEBIAN_FRONTEND=noninteractive
+
+    # 兼容 Debian 13 (libpcre2-dev) 与旧版 Debian/Ubuntu (libpcre3-dev)
+    local pcre_pkg="libpcre2-dev"
+    if ! apt-cache show libpcre2-dev >/dev/null 2>&1; then
+        pcre_pkg="libpcre3-dev"
+    fi
+
     local build_pkgs=(
-        git build-essential autotools-dev cdbs debhelper dh-autoreconf
-        gettext libev-dev libpcre2-dev libudns-dev pkg-config devscripts
+        git build-essential autoconf automake libtool gettext
+        pkg-config libev-dev "$pcre_pkg" libudns-dev ca-certificates
     )
     if ! apt-get install -y "${build_pkgs[@]}"; then
         error "安装编译依赖失败。"
@@ -181,26 +219,40 @@ install_from_source_deb() {
         return 1
     fi
 
+    info "正在编译 sniproxy (--enable-dns)..."
     (
         cd "${build_dir}/sniproxy" || exit 1
-        ./autogen.sh && dpkg-buildpackage -us -uc -b
+        ./autogen.sh && \
+        ./configure --prefix=/usr --sbindir=/usr/sbin --enable-dns && \
+        make -j"$(nproc 2>/dev/null || echo 1)"
     )
     if [[ $? -ne 0 ]]; then
         rm -rf "$build_dir"
-        error "编译 sniproxy .deb 安装包失败。"
+        error "源码编译 sniproxy 失败。"
         return 1
     fi
 
-    if ! dpkg -i "${build_dir}"/sniproxy_*.deb; then
-        apt-get install -f -y || {
-            rm -rf "$build_dir"
-            error "安装本地编译的 sniproxy 包失败。"
-            return 1
-        }
+    systemctl stop sniproxy 2>/dev/null || true
+    if ! (cd "${build_dir}/sniproxy" && make install); then
+        rm -rf "$build_dir"
+        error "安装编译后的 sniproxy 二进制文件失败。"
+        return 1
+    fi
+    rm -rf "$build_dir"
+
+    if ! has_sniproxy_dns_support; then
+        error "编译完成但仍未检测到 libudns 链接，请检查系统环境。"
+        return 1
     fi
 
-    rm -rf "$build_dir"
-    success "已从源码编译并安装 sniproxy。"
+    # 若是通过 apt 安装后再覆盖二进制的，锁定包防止 apt upgrade 覆盖回无 DNS 版本
+    if dpkg -s sniproxy >/dev/null 2>&1; then
+        apt-mark hold sniproxy >/dev/null 2>&1 || true
+        info "已锁定 sniproxy 软件包 (apt-mark hold)，防止系统更新覆盖回无 DNS 版本。"
+    fi
+
+    ensure_systemd_service
+    success "已成功编译并安装支持 DNS (libudns) 的 sniproxy。"
 }
 
 install_sniproxy() {
@@ -212,21 +264,37 @@ install_sniproxy() {
     fi
 
     if apt-cache show sniproxy >/dev/null 2>&1; then
-        info "检测到官方源中存在 sniproxy，正在安装..."
-        if apt-get install -y sniproxy ca-certificates; then
-            success "sniproxy 安装完成。"
+        # 如果此前已锁定且已支持 DNS，无需重复覆盖；否则先解除锁定以完成 apt 基础安装
+        if dpkg -s sniproxy >/dev/null 2>&1 && has_sniproxy_dns_support; then
+            success "检测到已安装支持 DNS (libudns) 的 sniproxy，跳过重复安装。"
             enable_sniproxy_default
             return 0
-        else
+        fi
+
+        apt-mark unhold sniproxy >/dev/null 2>&1 || true
+        info "检测到官方源中存在 sniproxy，正在安装基础包..."
+        if ! apt-get install -y sniproxy ca-certificates; then
             error "通过 apt-get 安装 sniproxy 失败。"
             return 1
+        fi
+
+        enable_sniproxy_default
+
+        if has_sniproxy_dns_support; then
+            success "sniproxy 安装完成，已具备 DNS (libudns) 解析支持。"
+            return 0
+        else
+            warn "检测到官方源安装的 sniproxy 缺少 libudns 支持（Debian 13 已知问题），无法解析 .* * / *:80 等通配规则。"
+            info "正在自动切换为源码编译以补齐 DNS 解析支持（保留系统 systemd 配置）..."
+            build_sniproxy_with_dns
+            return $?
         fi
     else
         warn "当前 APT 软件源未索引到 sniproxy 软件包。"
         local build_choice
-        build_choice="$(prompt_default "是否尝试从上游源码编译生成 .deb 并安装? (y/n)" "y")"
+        build_choice="$(prompt_default "是否从上游源码编译并安装支持 DNS 的 sniproxy? (y/n)" "y")"
         if [[ "$build_choice" =~ ^[Yy]$ ]]; then
-            install_from_source_deb && enable_sniproxy_default
+            build_sniproxy_with_dns
             return $?
         fi
         return 1
@@ -981,6 +1049,11 @@ show_status() {
     echo -e "${CYAN}=== SNIProxy 版本与运行状态 ===${NC}"
     if command -v sniproxy >/dev/null 2>&1; then
         sniproxy -V 2>&1 || true
+        if has_sniproxy_dns_support; then
+            echo -e "DNS 解析支持 (libudns): ${GREEN}已启用${NC}"
+        else
+            echo -e "DNS 解析支持 (libudns): ${RED}未启用${NC} (通配符 * 转发将不可用，建议重新执行选项 1 修复)"
+        fi
     else
         warn "尚未检测到 sniproxy 可执行文件。"
     fi
@@ -1084,17 +1157,31 @@ uninstall_flow() {
 
     systemctl stop sniproxy 2>/dev/null || true
     systemctl disable sniproxy 2>/dev/null || true
+    apt-mark unhold sniproxy >/dev/null 2>&1 || true
 
     local purge_cfg
     purge_cfg="$(prompt_default "是否同时删除配置文件 (${CONFIG_FILE})、备份与日志? (y/n)" "n")"
-    if [[ "$purge_cfg" =~ ^[Yy]$ ]]; then
-        apt-get purge -y sniproxy
-        rm -rf "$CONFIG_FILE" "$LOG_DIR" "$BACKUP_DIR"
-        success "已彻底卸载 sniproxy 并清理配置与日志。"
+
+    if dpkg -s sniproxy >/dev/null 2>&1; then
+        if [[ "$purge_cfg" =~ ^[Yy]$ ]]; then
+            apt-get purge -y sniproxy
+            rm -rf "$CONFIG_FILE" "$LOG_DIR" "$BACKUP_DIR"
+            success "已彻底卸载 sniproxy 并清理配置与日志。"
+        else
+            apt-get remove -y sniproxy
+            success "已卸载 sniproxy（保留了配置文件 ${CONFIG_FILE}）。"
+        fi
     else
-        apt-get remove -y sniproxy
-        success "已卸载 sniproxy（保留了配置文件 ${CONFIG_FILE}）。"
+        rm -f /usr/sbin/sniproxy /etc/systemd/system/sniproxy.service
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if [[ "$purge_cfg" =~ ^[Yy]$ ]]; then
+            rm -rf "$CONFIG_FILE" "$LOG_DIR" "$BACKUP_DIR"
+            success "已彻底卸载源码安装的 sniproxy 并清理配置与日志。"
+        else
+            success "已卸载源码安装的 sniproxy（保留了配置文件 ${CONFIG_FILE}）。"
+        fi
     fi
+
     apt-get autoremove -y >/dev/null 2>&1 || true
 }
 
