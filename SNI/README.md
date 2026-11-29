@@ -16,16 +16,25 @@
 - **全周期管理菜单**：
   - 支持交互式增删 `listen` 监听端口、增删 `table` 域名规则、动态修改 `resolver`、查看 `systemd` 状态与 `ss` 监听端口、查看实时日志、自动检测并放行 UFW 防火墙端口，以及保留或清理配置的一键卸载。
 
-## 使用方法
+## 快速使用
 
-将 [install_sniproxy.sh](install_sniproxy.sh) 上传至 Debian 13 服务器后运行：
+脚本地址：`https://raw.githubusercontent.com/GogogogoDAI/Xingtian/refs/heads/main/SNI/install_sniproxy.sh`
+
+在目标 Debian 13 服务器上下载并运行（推荐保留脚本以便后续使用管理菜单）：
+
+**使用 `curl`：**
 
 ```bash
-chmod +x install_sniproxy.sh
-sudo ./install_sniproxy.sh
+curl -fsSL https://raw.githubusercontent.com/GogogogoDAI/Xingtian/refs/heads/main/SNI/install_sniproxy.sh -o install_sniproxy.sh && chmod +x install_sniproxy.sh && sudo ./install_sniproxy.sh
 ```
 
-> 提示：由于脚本需要交互式输入，请勿直接通过 `curl ... | bash` 管道执行，请先下载到本地再运行。
+**或使用 `wget`：**
+
+```bash
+wget -qO install_sniproxy.sh https://raw.githubusercontent.com/GogogogoDAI/Xingtian/refs/heads/main/SNI/install_sniproxy.sh && chmod +x install_sniproxy.sh && sudo ./install_sniproxy.sh
+```
+
+> 提示：由于脚本需要交互式输入，请勿直接通过 `curl ... | bash` 管道运行；下载后执行 `sudo ./install_sniproxy.sh` 即可正常交互，后续也可直接再次运行进行服务管理。
 
 ## 交互菜单说明
 
