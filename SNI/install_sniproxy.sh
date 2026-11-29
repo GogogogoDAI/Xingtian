@@ -103,6 +103,22 @@ prompt_port() {
     done
 }
 
+prompt_port_required() {
+    local prompt_msg="$1"
+    local port=""
+    while true; do
+        if ! read -r -p "${prompt_msg}: " port; then
+            echo "" >&2
+            exit 1
+        fi
+        if is_valid_port "$port"; then
+            echo "$port"
+            return 0
+        fi
+        warn "端口无效，请手动输入 1-65535 之间的整数。" >&2
+    done
+}
+
 prompt_bind_prefix() {
     local bind_choice custom_ip
     echo "请选择监听地址绑定方式:" >&2
@@ -404,8 +420,8 @@ write_initial_config() {
 
     echo ""
     echo -e "${CYAN}--- 选择监听与代理模式 ---${NC}"
-    echo "  1) 通用 SNI 透明代理 (默认添加 HTTP + HTTPS 监听，分别转发 *:80 与 *:443)"
-    echo "  2) 白名单 SNI 透明代理 (默认添加 HTTP + HTTPS 监听，仅放行指定域名到 *:80 / *:443)"
+    echo "  1) 通用 SNI 透明代理 (手动设置 HTTP + HTTPS 监听端口，分别转发 *:80 与 *:443)"
+    echo "  2) 白名单 SNI 透明代理 (手动设置 HTTP + HTTPS 监听端口，仅放行指定域名到 *:80 / *:443)"
     echo "  3) 自定义单端口 / 指定后端分流 (适合反向代理或自定义端口)"
     local preset_choice
     read -r -p "请输入选项 [1-3, 默认 1]: " preset_choice
@@ -428,7 +444,7 @@ write_initial_config() {
 
     if [[ "$preset_choice" == "3" ]]; then
         local custom_port proto_choice proto_val default_target table_name target_addr domain_input regex_val
-        custom_port="$(prompt_port "请输入监听端口" "443")"
+        custom_port="$(prompt_port_required "请手动输入监听端口")"
         ports_to_open+=("$custom_port")
 
         echo "请选择协议类型:"
@@ -476,13 +492,13 @@ write_initial_config() {
         table_blocks+="}"$'\n'
     else
         local http_port https_port
-        http_port="$(prompt_port "请输入 HTTP 监听端口 (对应 table 目标 *:80)" "80")"
+        http_port="$(prompt_port_required "请手动输入 HTTP 监听端口 (对应 table 目标 *:80)")"
         ports_to_open+=("$http_port")
 
-        https_port="$(prompt_port "请输入 HTTPS (TLS) 监听端口 (对应 table 目标 *:443)" "443")"
+        https_port="$(prompt_port_required "请手动输入 HTTPS (TLS) 监听端口 (对应 table 目标 *:443)")"
         while [[ "$https_port" == "$http_port" ]]; do
             warn "HTTPS 监听端口不能与 HTTP 监听端口 (${http_port}) 相同。"
-            https_port="$(prompt_port "请重新输入 HTTPS (TLS) 监听端口" "443")"
+            https_port="$(prompt_port_required "请重新手动输入 HTTPS (TLS) 监听端口")"
         done
         ports_to_open+=("$https_port")
 
@@ -674,6 +690,27 @@ list_listeners() {
     }' "$CONFIG_FILE"
 }
 
+update_listen_address() {
+    local old_listen="$1"
+    local new_listen="$2"
+    local tmp_file
+    tmp_file="$(mktemp)"
+    awk -v old_l="$old_listen" -v new_l="$new_listen" '
+        {
+            if ($0 ~ /^[[:space:]]*listen[[:space:]]+[^[:space:]]+[[:space:]]*\{/) {
+                line = $0
+                sub(/^[[:space:]]*listen[[:space:]]+/, "", line)
+                sub(/[[:space:]]*\{.*/, "", line)
+                if (line == old_l) {
+                    print "listen " new_l " {"
+                    next
+                }
+            }
+            print
+        }
+    ' "$CONFIG_FILE" > "$tmp_file" && mv "$tmp_file" "$CONFIG_FILE"
+}
+
 remove_listen_block() {
     local target_listen="$1"
     local tmp_file
@@ -730,10 +767,11 @@ manage_listeners_flow() {
 
     echo ""
     echo "  a) 添加新的监听端口 (自动创建对应 table)"
+    echo "  m) 修改已有监听端口"
     echo "  d) 删除已有监听端口"
     echo "  0) 返回上级菜单"
     local act
-    read -r -p "请选择操作 [a/d/0]: " act || return 0
+    read -r -p "请选择操作 [a/m/d/0]: " act || return 0
 
     case "$act" in
         a|A)
@@ -747,12 +785,12 @@ manage_listeners_flow() {
             if [[ "${proto_choice:-1}" == "2" ]]; then
                 proto_val="http"
                 default_target="*:80"
-                port="$(prompt_port "请输入 HTTP 监听端口" "80")"
+                port="$(prompt_port_required "请手动输入 HTTP 监听端口")"
                 default_table="http_hosts"
             else
                 proto_val="tls"
                 default_target="*:443"
-                port="$(prompt_port "请输入 HTTPS (TLS) 监听端口" "443")"
+                port="$(prompt_port_required "请手动输入 HTTPS (TLS) 监听端口")"
                 default_table="https_hosts"
             fi
 
@@ -799,6 +837,53 @@ EOF
 
             success "已添加监听 ${bind_addr} (proto=${proto_val}, table=${target_table})。"
             offer_ufw_allow "$port"
+            restart_and_verify
+            ;;
+        m|M)
+            if (( ${#listeners[@]} == 0 )); then
+                warn "没有可修改的监听端口。"
+                return 0
+            fi
+            local idx
+            read -r -p "请输入要修改的监听序号 [1-${#listeners[@]}]: " idx || return 0
+            if ! [[ "$idx" =~ ^[0-9]+$ ]] || (( idx < 1 || idx > ${#listeners[@]} )); then
+                warn "无效序号。"
+                return 1
+            fi
+
+            local target_l="${listeners[$((idx - 1))]}"
+            local old_prefix=""
+            if [[ "$target_l" == *:* ]]; then
+                old_prefix="${target_l%:*}:"
+            fi
+
+            local change_ip new_prefix new_port new_bind_addr t
+            change_ip="$(prompt_default "是否同时修改绑定 IP (当前: ${old_prefix:-仅端口})? (y/n)" "n")"
+            if [[ "$change_ip" =~ ^[Yy]$ ]]; then
+                new_prefix="$(prompt_bind_prefix)"
+            else
+                new_prefix="$old_prefix"
+            fi
+
+            new_port="$(prompt_port_required "请手动输入新的监听端口")"
+            new_bind_addr="${new_prefix}${new_port}"
+
+            if [[ "$new_bind_addr" == "$target_l" ]]; then
+                info "监听地址未变化，跳过修改。"
+                return 0
+            fi
+
+            for t in "${listeners[@]}"; do
+                if [[ "$t" == "$new_bind_addr" ]]; then
+                    warn "监听 ${new_bind_addr} 已存在，不能重复。"
+                    return 1
+                fi
+            done
+
+            backup_config
+            update_listen_address "$target_l" "$new_bind_addr"
+            success "已将监听 ${target_l} 修改为 ${new_bind_addr}。"
+            offer_ufw_allow "$new_port"
             restart_and_verify
             ;;
         d|D)
@@ -1199,7 +1284,7 @@ firewall_flow() {
 
     if (( ${#listeners[@]} == 0 )); then
         local custom_p
-        custom_p="$(prompt_port "未检测到配置监听，请输入要放行的 TCP 端口" "443")"
+        custom_p="$(prompt_port_required "未检测到配置监听，请手动输入要放行的 TCP 端口")"
         offer_ufw_allow "$custom_p"
         return 0
     fi
@@ -1269,7 +1354,7 @@ main_menu() {
         echo -e "${GREEN}  Debian 13 SNIProxy 交互式安装与管理脚本  ${NC}"
         echo -e "${GREEN}===========================================${NC}"
         echo "  1) 一键安装并配置 SNIProxy (初始化)"
-        echo "  2) 监听端口管理 (添加 / 删除 listen 端口)"
+        echo "  2) 监听端口管理 (添加 / 修改 / 删除 listen 端口)"
         echo "  3) 域名路由规则管理 (白名单 / 转发 / 全放行)"
         echo "  4) 修改 DNS 解析器设置 (nameserver / IPv4-IPv6)"
         echo "  5) 查看运行状态与当前配置"
