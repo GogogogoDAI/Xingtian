@@ -48,7 +48,7 @@ sudo bash install_bbrv3.sh
 
 | 项目 | 要求 |
 |------|------|
-| 操作系统 | Debian 10 / 11 / 12（及更高版本） |
+| 操作系统 | Debian 10 / 11 / 12 / **13 (Trixie)** |
 | 内存 | ≥ 512 MB（优化适配 **1GB** 内存） |
 | CPU | 单核及以上（优化适配**双核**） |
 | 磁盘 | ≥ 2 GB 可用空间 |
@@ -56,7 +56,9 @@ sudo bash install_bbrv3.sh
 | 权限 | **root** 或 sudo |
 | 内核（BBRv3）| ≥ 6.2（推荐 **6.5+**） |
 
-> **注意**：Debian 12 (Bookworm) 默认内核为 6.1，脚本会自动从 backports 安装最新内核。
+> **注意**：
+> - Debian 13 (Trixie) 默认内核为 **6.12**，**原生支持 BBRv3**，选择选项 `2` 直接启用即可，无需升级内核
+> - Debian 12 (Bookworm) 默认内核为 6.1，脚本会自动从 backports 安装最新内核
 
 ---
 
