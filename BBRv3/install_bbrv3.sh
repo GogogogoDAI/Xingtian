@@ -2,7 +2,7 @@
 # =============================================================================
 #  BBRv3 一键安装脚本 for Debian
 #  适配：1GB 内存 / 双核 CPU
-#  作者：Auto-Generated
+#  支持：Debian 10 (Buster) / 11 (Bullseye) / 12 (Bookworm) / 13 (Trixie)
 #  说明：自动编译或安装支持 BBRv3 的内核，启用 BBR 拥塞控制
 # =============================================================================
 
@@ -55,7 +55,38 @@ check_os() {
         exit 1
     fi
     DEBIAN_VER=$(cat /etc/debian_version)
-    info "检测到 Debian 版本：$DEBIAN_VER"
+    DEBIAN_CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release 2>/dev/null || echo "unknown")
+    DEBIAN_ID=$(grep -oP '(?<=^VERSION_ID=").*(?=")' /etc/os-release 2>/dev/null || echo "0")
+
+    # 版本支持检查
+    case "$DEBIAN_CODENAME" in
+        buster|bullseye|bookworm|trixie|forky)
+            : ;;  # 支持的版本
+        *)
+            # 尝试通过版本号判断
+            if (( ${DEBIAN_ID%%.*} >= 10 )) 2>/dev/null; then
+                warn "未知 Debian 代号 '$DEBIAN_CODENAME'，尝试继续..."
+            else
+                error "不支持的 Debian 版本：$DEBIAN_VER ($DEBIAN_CODENAME)"
+                error "支持：Debian 10 (Buster) / 11 (Bullseye) / 12 (Bookworm) / 13 (Trixie)"
+                exit 1
+            fi
+            ;;
+    esac
+
+    # Debian 13 (Trixie) 特殊提示
+    if [[ "$DEBIAN_CODENAME" == "trixie" ]]; then
+        info "检测到 Debian 13 (Trixie) ✓"
+        info "Trixie 默认内核为 6.12，原生支持 BBRv3，无需升级内核！"
+    elif [[ "$DEBIAN_CODENAME" == "bookworm" ]]; then
+        info "检测到 Debian 12 (Bookworm)，默认内核 6.1，需要升级至 backports 内核（≥6.5）"
+    elif [[ "$DEBIAN_CODENAME" == "bullseye" ]]; then
+        info "检测到 Debian 11 (Bullseye)，默认内核 5.10，需要升级内核"
+    elif [[ "$DEBIAN_CODENAME" == "buster" ]]; then
+        warn "检测到 Debian 10 (Buster)，支持有限，建议升级到 Debian 12/13"
+    fi
+
+    info "Debian 版本：$DEBIAN_VER  代号：$DEBIAN_CODENAME"
 }
 
 check_arch() {
@@ -125,6 +156,7 @@ EOF
     echo -e "${RESET}"
     echo -e "  ${BOLD}Debian BBRv3 一键安装脚本${RESET}"
     echo -e "  适配：1GB 内存 / 双核 CPU"
+    echo -e "  支持：Debian 10 / 11 / 12 / ${GREEN}13 (Trixie)${RESET}"
     echo -e "  日志：${LOG_FILE}"
     hr
 }
@@ -132,12 +164,18 @@ EOF
 show_status() {
     get_current_kernel_info
     check_bbrv3_support
+    local CODENAME
+    CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release 2>/dev/null || echo "unknown")
+    local DEBIAN_VER_SHOW
+    DEBIAN_VER_SHOW=$(cat /etc/debian_version 2>/dev/null || echo "unknown")
+
     echo ""
     echo -e "  ${BOLD}当前系统状态${RESET}"
     hr
-    printf "  %-22s %s\n" "内核版本："      "$CURRENT_KERNEL"
-    printf "  %-22s %s\n" "拥塞控制算法："  "$CURRENT_BBR"
-    printf "  %-22s %s\n" "队列调度算法："  "$CURRENT_QDISC"
+    printf "  %-22s %s\n" "Debian 版本："    "$DEBIAN_VER_SHOW ($CODENAME)"
+    printf "  %-22s %s\n" "内核版本："        "$CURRENT_KERNEL"
+    printf "  %-22s %s\n" "拥塞控制算法："    "$CURRENT_BBR"
+    printf "  %-22s %s\n" "队列调度算法："    "$CURRENT_QDISC"
 
     if [[ "$BBR3_CAPABLE" == "true" ]]; then
         printf "  %-22s ${GREEN}%s${RESET}\n" "BBRv3 支持："  "✓ 当前内核支持（$CURRENT_KERNEL）"
@@ -151,6 +189,11 @@ show_status() {
     else
         printf "  %-22s ${RED}%s${RESET}\n"   "BBR 状态："    "✗ 未启用"
     fi
+
+    # Debian 13 (Trixie) 原生 BBRv3 提示
+    if [[ "$CODENAME" == "trixie" && "$BBR3_CAPABLE" == "true" ]]; then
+        printf "  %-22s ${GREEN}%s${RESET}\n" "Trixie 状态："  "✓ 原生 BBRv3 内核，可直接启用（选项 2）"
+    fi
     hr
 }
 
@@ -161,7 +204,7 @@ show_menu() {
     echo -e "  ${BOLD}请选择操作：${RESET}"
     echo ""
     echo -e "  ${GREEN}1)${RESET} 自动安装最新 BBRv3 内核（推荐，从 Debian backports）"
-    echo -e "  ${GREEN}2)${RESET} 仅启用 BBR（当前内核已满足版本要求）"
+    echo -e "  ${GREEN}2)${RESET} 仅启用 BBR（当前内核已满足版本要求 / Debian 13 推荐）"
     echo -e "  ${GREEN}3)${RESET} 配置系统 sysctl 参数（网络优化）"
     echo -e "  ${GREEN}4)${RESET} 查看当前 BBR / 内核状态"
     echo -e "  ${GREEN}5)${RESET} 卸载 BBRv3 内核（恢复默认）"
@@ -185,11 +228,51 @@ install_bbrv3_kernel() {
     apt-get update -qq 2>&1 | tee -a "$LOG_FILE"
 
     # 确认 Debian 版本，决定 backports 源
-    DEBIAN_CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release || echo "bookworm")
+    local DEBIAN_CODENAME
+    DEBIAN_CODENAME=$(grep -oP '(?<=VERSION_CODENAME=).*' /etc/os-release 2>/dev/null || echo "bookworm")
     info "Debian Codename：$DEBIAN_CODENAME"
 
-    # 添加 backports 源（如未添加）
-    BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free"
+    # ----------------------------------------------------------------
+    # Debian 13 (Trixie) 特殊处理
+    # Trixie 默认内核 6.12 已原生支持 BBRv3，无需安装新内核
+    # ----------------------------------------------------------------
+    if [[ "$DEBIAN_CODENAME" == "trixie" ]]; then
+        check_bbrv3_support
+        if [[ "$BBR3_CAPABLE" == "true" ]]; then
+            echo ""
+            echo -e "${GREEN}╔══════════════════════════════════════════════╗${RESET}"
+            echo -e "${GREEN}║  Debian 13 (Trixie) 检测到原生 BBRv3 内核   ║${RESET}"
+            echo -e "${GREEN}║  当前内核：$(uname -r)${RESET}"
+            echo -e "${GREEN}║  无需升级内核，直接启用 BBR 即可！          ║${RESET}"
+            echo -e "${GREEN}╚══════════════════════════════════════════════╝${RESET}"
+            echo ""
+            read -rp "  是否立即启用 BBR（推荐）？[Y/n] " CONFIRM
+            [[ "${CONFIRM,,}" == "n" ]] && { info "已取消。"; return; }
+            configure_sysctl_silent
+            apply_sysctl
+            echo ""
+            echo -e "${GREEN}✓ BBRv3 已在 Debian 13 上成功启用！${RESET}"
+            echo -e "  当前拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control)"
+            echo -e "  当前队列调度：$(sysctl -n net.core.default_qdisc)"
+            press_enter
+            return
+        else
+            warn "Trixie 内核版本低于预期，尝试从 trixie-backports 安装更新内核..."
+        fi
+    fi
+
+    # ----------------------------------------------------------------
+    # Debian 10/11/12 通用：通过 backports 安装最新内核
+    # ----------------------------------------------------------------
+
+    # Debian 13 的 backports 写法与旧版相同
+    local BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free"
+
+    # Debian 13 non-free-firmware 分区适配（Bookworm+ 要求）
+    if [[ "$DEBIAN_CODENAME" == "trixie" || "$DEBIAN_CODENAME" == "bookworm" ]]; then
+        BACKPORTS_LINE="deb http://deb.debian.org/debian ${DEBIAN_CODENAME}-backports main contrib non-free non-free-firmware"
+    fi
+
     if ! grep -qr "${DEBIAN_CODENAME}-backports" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
         info "添加 Debian backports 源..."
         echo "$BACKPORTS_LINE" > /etc/apt/sources.list.d/backports.list
@@ -212,20 +295,25 @@ install_bbrv3_kernel() {
 
     # 选择最新内核
     LATEST_KERNEL=$(echo "$AVAILABLE_KERNELS" | tail -1)
+    if [[ -z "$LATEST_KERNEL" ]]; then
+        warn "未找到具体版本号内核，使用通用内核包..."
+        LATEST_KERNEL="linux-image-amd64"
+        [[ "$ARCH" == "aarch64" ]] && LATEST_KERNEL="linux-image-arm64"
+    fi
+
     warn "即将安装内核：${LATEST_KERNEL}"
-    warn "1GB 内存模式：编译选项已优化为低资源消耗"
+    warn "1GB 内存模式：已优化为低资源消耗"
 
     echo ""
     read -rp "  确认安装？[y/N] " CONFIRM
     [[ "${CONFIRM,,}" != "y" ]] && { info "已取消安装。"; return; }
 
-    # 安装内核
+    # 安装内核（带 fallback）
     info "安装内核 ${LATEST_KERNEL}（低内存模式）..."
     DEBIAN_FRONTEND=noninteractive apt-get install -y \
         -t "${DEBIAN_CODENAME}-backports" \
-        "${LATEST_KERNEL}" linux-headers-"${LATEST_KERNEL#linux-image-}" \
+        "${LATEST_KERNEL}" \
         2>&1 | tee -a "$LOG_FILE" || \
-    # fallback: 安装通用 backports 内核
     DEBIAN_FRONTEND=noninteractive apt-get install -y \
         -t "${DEBIAN_CODENAME}-backports" \
         linux-image-amd64 \
