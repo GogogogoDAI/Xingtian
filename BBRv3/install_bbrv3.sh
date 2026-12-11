@@ -102,7 +102,7 @@ get_codename() {
     if [[ -z "$codename" ]] && command -v lsb_release >/dev/null 2>&1; then
         codename="$(lsb_release -sc 2>/dev/null || true)"
     fi
-    echo "${codename:-releases}"
+    echo "${codename:-bookworm}"
 }
 
 # 检测 x86-64 psABI 微架构等级 (对应 XanMod 官方 check_x86-64_psabi.sh 逻辑)
@@ -230,24 +230,34 @@ setup_xanmod_repo() {
     info "正在导入 XanMod 官方 GPG 密钥..."
     download_and_import_xanmod_key || return 1
 
-    local codename repo_dist
+    local codename repo_dist="" cand
     codename="$(get_codename)"
-    repo_dist="releases"
 
-    # 优先检测系统发行代号在 XanMod 仓库中是否存在，不存在则回退到通用 releases
-    if [[ -n "$codename" ]] && [[ "$codename" != "releases" ]]; then
-        if curl -fsI --max-time 8 "${XANMOD_REPO_BASE}/dists/${codename}/Release" >/dev/null 2>&1; then
-            repo_dist="$codename"
+    # XanMod 官方仓库已移除旧版 releases 通道及旧发行版 (如 bullseye/jammy)，按优先级探测可用通道
+    local candidates=("$codename" "bookworm" "trixie")
+    for cand in "${candidates[@]}"; do
+        [[ -z "$cand" ]] && continue
+        if curl -fsSL --connect-timeout 8 --max-time 15 -o /dev/null "${XANMOD_REPO_BASE}/dists/${cand}/InRelease" 2>/dev/null \
+            || wget -qT 10 -t 1 --spider "${XANMOD_REPO_BASE}/dists/${cand}/InRelease" 2>/dev/null; then
+            repo_dist="$cand"
+            break
         fi
+    done
+
+    if [[ -z "$repo_dist" ]]; then
+        warn "无法在线探测 XanMod 可用通道，默认尝试使用 ${codename}..."
+        repo_dist="$codename"
+    elif [[ "$repo_dist" != "$codename" ]]; then
+        warn "XanMod 官方仓库暂未提供 ${codename} 通道，已自动回退至兼容的 ${repo_dist} 通道。"
     fi
 
     info "正在配置 XanMod APT 软件源 (通道: ${repo_dist})..."
     echo "deb [signed-by=${KEYRING_FILE}] ${XANMOD_REPO_BASE} ${repo_dist} main" > "$REPO_FILE"
 
     if ! apt-get update -y; then
-        if [[ "$repo_dist" != "releases" ]]; then
-            warn "使用 ${repo_dist} 通道更新失败，尝试回退到 releases 通道..."
-            echo "deb [signed-by=${KEYRING_FILE}] ${XANMOD_REPO_BASE} releases main" > "$REPO_FILE"
+        if [[ "$repo_dist" != "bookworm" ]]; then
+            warn "使用 ${repo_dist} 通道更新失败，尝试回退到 bookworm 通道..."
+            echo "deb [signed-by=${KEYRING_FILE}] ${XANMOD_REPO_BASE} bookworm main" > "$REPO_FILE"
             if ! apt-get update -y; then
                 error "XanMod 软件源更新失败，请检查网络或 DNS 设置。"
                 return 1
