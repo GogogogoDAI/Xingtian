@@ -10,7 +10,11 @@ KEYRING_DIR="/etc/apt/keyrings"
 KEYRING_FILE="${KEYRING_DIR}/xanmod-archive-keyring.gpg"
 REPO_FILE="/etc/apt/sources.list.d/xanmod-release.list"
 SYSCTL_FILE="/etc/sysctl.d/99-bbrv3.conf"
-XANMOD_KEY_URL="https://dl.xanmod.org/archive.key"
+XANMOD_KEY_URLS=(
+    "https://gitlab.com/afrd.gpg"
+    "https://dl.xanmod.org/archive.key"
+    "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x86F7D09EE734E623"
+)
 XANMOD_REPO_BASE="http://deb.xanmod.org"
 
 # 颜色定义
@@ -185,16 +189,46 @@ install_prerequisites() {
     success "基础依赖安装完成。"
 }
 
-setup_xanmod_repo() {
-    info "正在导入 XanMod 官方 GPG 密钥..."
+download_and_import_xanmod_key() {
     mkdir -p "$KEYRING_DIR"
     rm -f "$KEYRING_FILE"
 
-    if ! wget -qO - "$XANMOD_KEY_URL" | gpg --dearmor -o "$KEYRING_FILE"; then
-        error "下载或导入 XanMod GPG 密钥失败，请检查网络连接。"
+    local tmp_key url fetched=0
+    tmp_key="$(mktemp)"
+
+    for url in "${XANMOD_KEY_URLS[@]}"; do
+        info "尝试获取 GPG 密钥: ${url}"
+        : > "$tmp_key"
+
+        if curl -fsSL --connect-timeout 10 --max-time 25 --retry 2 "$url" -o "$tmp_key" 2>/dev/null \
+            || wget -qT 15 -t 2 -O "$tmp_key" "$url" 2>/dev/null; then
+            if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp_key" 2>/dev/null; then
+                if gpg --batch --yes --dearmor -o "$KEYRING_FILE" "$tmp_key" 2>/dev/null && [[ -s "$KEYRING_FILE" ]]; then
+                    chmod 644 "$KEYRING_FILE"
+                    fetched=1
+                    success "已成功导入 XanMod GPG 密钥。"
+                    break
+                fi
+            else
+                warn "该地址返回的内容不是有效的 OpenPGP 公钥（可能被 Cloudflare 拦截），尝试下一个源..."
+            fi
+        else
+            warn "从该地址下载失败，尝试下一个源..."
+        fi
+    done
+
+    rm -f "$tmp_key"
+
+    if (( fetched == 0 )); then
+        error "所有官方 GPG 密钥源均下载或导入失败，请检查服务器网络、DNS 或 IPv4/IPv6 连通性。"
         return 1
     fi
-    chmod 644 "$KEYRING_FILE"
+    return 0
+}
+
+setup_xanmod_repo() {
+    info "正在导入 XanMod 官方 GPG 密钥..."
+    download_and_import_xanmod_key || return 1
 
     local codename repo_dist
     codename="$(get_codename)"
