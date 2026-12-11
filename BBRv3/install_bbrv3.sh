@@ -176,6 +176,11 @@ check_secure_boot() {
 }
 
 install_prerequisites() {
+    # 清理残留或旧版失效的 XanMod 源配置，避免阻断后续 apt-get update
+    if [[ -f "$REPO_FILE" ]]; then
+        rm -f "$REPO_FILE"
+    fi
+
     info "正在安装基础依赖 (wget, curl, gnupg, ca-certificates, lsb-release)..."
     export DEBIAN_FRONTEND=noninteractive
     if ! apt-get update -y; then
