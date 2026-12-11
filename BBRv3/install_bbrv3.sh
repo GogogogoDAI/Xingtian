@@ -175,11 +175,37 @@ check_secure_boot() {
     return 0
 }
 
-install_prerequisites() {
-    # 清理残留或旧版失效的 XanMod 源配置，避免阻断后续 apt-get update
-    if [[ -f "$REPO_FILE" ]]; then
-        rm -f "$REPO_FILE"
+cleanup_stale_xanmod_repos() {
+    local f
+    rm -f "$REPO_FILE"
+
+    # 清理 /etc/apt/sources.list.d/ 下其他脚本或历史残留的 xanmod 源文件 (.list / .sources)
+    shopt -s nullglob
+    for f in /etc/apt/sources.list.d/*; do
+        [[ -f "$f" ]] || continue
+        if [[ "$(basename "$f")" == *xanmod* ]]; then
+            warn "检测到残留的 XanMod 源文件，正在移除: ${f}"
+            rm -f "$f"
+        elif grep -q 'deb\.xanmod\.org' "$f" 2>/dev/null; then
+            if [[ "$f" == *.list ]]; then
+                warn "检测到 ${f} 中包含旧版 XanMod 源配置，已自动注释清理。"
+                sed -i -E 's|^(\s*deb\s+.*deb\.xanmod\.org.*)|# [已由 BBRv3 脚本清理] \1|' "$f"
+            else
+                warn "检测到 ${f} 中包含 deb.xanmod.org 配置，请手动检查该文件。"
+            fi
+        fi
+    done
+    shopt -u nullglob
+
+    # 清理 /etc/apt/sources.list 中可能手写或残留的 xanmod 源行
+    if [[ -f /etc/apt/sources.list ]] && grep -qE '^\s*deb\s+.*deb\.xanmod\.org' /etc/apt/sources.list; then
+        warn "检测到 /etc/apt/sources.list 中包含旧版 XanMod 源配置，已自动注释清理。"
+        sed -i -E 's|^(\s*deb\s+.*deb\.xanmod\.org.*)|# [已由 BBRv3 脚本清理] \1|' /etc/apt/sources.list
     fi
+}
+
+install_prerequisites() {
+    cleanup_stale_xanmod_repos
 
     info "正在安装基础依赖 (wget, curl, gnupg, ca-certificates, lsb-release)..."
     export DEBIAN_FRONTEND=noninteractive
